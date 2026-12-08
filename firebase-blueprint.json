@@ -171,6 +171,42 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "accion", "modulo", "detalle", "recursoId", "estado", "createdAt", "updatedAt"]
+    },
+    "MessagingDeviceRecord": {
+      "title": "MessagingDeviceRecord",
+      "description": "Dispositivo Android autenticado registrado para recibir notificaciones FCM",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "fcmToken": { "type": "string" },
+        "platform": { "type": "string", "enum": ["ANDROID"] },
+        "appVersion": { "type": "string" },
+        "notificationsEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "deviceId", "fcmToken", "platform", "appVersion", "notificationsEnabled", "createdAt", "updatedAt"]
+    },
+    "ScheduledNotificationRecord": {
+      "title": "ScheduledNotificationRecord",
+      "description": "Alerta procesal programada con clave de deduplicación determinística",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "dedupKey": { "type": "string" },
+        "category": { "type": "string", "enum": ["VENCIMIENTO", "AUDIENCIA", "TAREA", "ALERTA"] },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "resourceId": { "type": "string" },
+        "scheduledAtIso": { "type": "string" },
+        "scheduledEpochMs": { "type": "integer" },
+        "status": { "type": "string", "enum": ["PROGRAMADA", "ENVIADA", "CANCELADA", "ERROR"] },
+        "sentCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "dedupKey", "category", "title", "body", "resourceId", "scheduledAtIso", "scheduledEpochMs", "status", "sentCount", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -205,6 +241,14 @@
     "/users/{userId}/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditEventRecord" },
       "description": "Bitácora de auditoría de acciones del usuario"
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/MessagingDeviceRecord" },
+      "description": "Tokens FCM y estado de permisos de dispositivos del usuario"
+    },
+    "/users/{userId}/scheduledNotifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/ScheduledNotificationRecord" },
+      "description": "Alertas procesales, audiencias y tareas programadas con deduplicación"
     }
   }
 }

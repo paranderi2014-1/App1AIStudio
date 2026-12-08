@@ -190,3 +190,36 @@ data class AuditEventRecord(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
+
+@Keep
+@IgnoreExtraProperties
+data class MessagingDeviceRecord(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val deviceId: String = "",
+    val fcmToken: String = "",
+    val platform: String = "ANDROID",
+    val appVersion: String = "1.0",
+    val notificationsEnabled: Boolean = false,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class ScheduledNotificationRecord(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val dedupKey: String = "",
+    val category: String = "VENCIMIENTO",
+    val title: String = "",
+    val body: String = "",
+    val resourceId: String = "",
+    val scheduledAtIso: String = "",
+    val scheduledEpochMs: Long = 0L,
+    val status: String = "PROGRAMADA",
+    val sentCount: Long = 0L,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+

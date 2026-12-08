@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.app.Activity
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -15,12 +20,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FolderCopy
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.AlertDialog
@@ -46,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,19 +63,29 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import com.example.data.catalog.OfficialLegalPortal
 import com.example.data.catalog.ParaguayLegalCatalog
+import com.example.data.legal.SimpleDate
+import com.example.data.notifications.LegalAlertCategory
+import com.example.data.notifications.NotificationHelper
 import com.example.data.remote.AuditEventRecord
 import com.example.data.remote.CongressProbeResponse
+import com.example.data.remote.EnrolledMfaFactorUi
+import com.example.data.remote.FirebaseMfaManager
 import com.example.data.remote.LegalCaseRecord
 import com.example.data.remote.ProceduralDeadlineRecord
+import com.example.data.remote.ScheduledNotificationRecord
 import com.example.data.remote.SourceProbeResult
 import com.example.ui.UiState
 import com.example.ui.theme.StatusEstimatedColor
 import com.example.ui.theme.StatusPendingColor
 import com.example.ui.theme.StatusReviewRequiredColor
 import com.example.ui.theme.StatusVerifiedColor
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,6 +95,7 @@ fun OperationsAndSecurityScreen(
     casesState: UiState<List<LegalCaseRecord>>,
     deadlinesState: UiState<List<ProceduralDeadlineRecord>>,
     auditLogsState: UiState<List<AuditEventRecord>>,
+    scheduledNotificationsState: UiState<List<ScheduledNotificationRecord>>,
     probeResults: Map<String, SourceProbeResult>,
     probingPortalId: String?,
     congressProbe: CongressProbeResponse?,
@@ -97,6 +117,9 @@ fun OperationsAndSecurityScreen(
     onProbePortal: (OfficialLegalPortal) -> Unit,
     onProbeCongressApi: (String) -> Unit,
     onConsultPortalInChat: (String) -> Unit,
+    onSyncFcmToken: (showFeedback: Boolean) -> Unit,
+    onScheduleNotification: (LegalAlertCategory, String, String, String) -> Unit,
+    onCancelNotification: (String) -> Unit,
     onExportWorkspaceJson: () -> String,
     onFeedback: (String) -> Unit
 ) {
@@ -165,6 +188,10 @@ fun OperationsAndSecurityScreen(
             else -> SecurityAndAuditTab(
                 userDisplayName = userDisplayName,
                 auditLogsState = auditLogsState,
+                scheduledNotificationsState = scheduledNotificationsState,
+                onSyncFcmToken = onSyncFcmToken,
+                onScheduleNotification = onScheduleNotification,
+                onCancelNotification = onCancelNotification,
                 onExportWorkspaceJson = onExportWorkspaceJson,
                 onFeedback = onFeedback
             )
@@ -418,12 +445,52 @@ private fun NewLegalCaseDialog(
 private fun SecurityAndAuditTab(
     userDisplayName: String,
     auditLogsState: UiState<List<AuditEventRecord>>,
+    scheduledNotificationsState: UiState<List<ScheduledNotificationRecord>>,
+    onSyncFcmToken: (showFeedback: Boolean) -> Unit,
+    onScheduleNotification: (LegalAlertCategory, String, String, String) -> Unit,
+    onCancelNotification: (String) -> Unit,
     onExportWorkspaceJson: () -> String,
     onFeedback: (String) -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
     val logs = (auditLogsState as? UiState.Success)?.data.orEmpty()
+    val scheduledNotifs = (scheduledNotificationsState as? UiState.Success)?.data.orEmpty()
+
+    // MFA SMS State
+    var enrolledFactors by remember { mutableStateOf<List<EnrolledMfaFactorUi>>(FirebaseMfaManager.getEnrolledFactors()) }
+    var mfaPhoneInput by rememberSaveable { mutableStateOf("+595") }
+    var mfaLabelInput by rememberSaveable { mutableStateOf("Teléfono Estudio") }
+    var mfaVerificationId by remember { mutableStateOf<String?>(null) }
+    var mfaOtpInput by rememberSaveable { mutableStateOf("") }
+    var mfaBusy by remember { mutableStateOf(false) }
+    var mfaNeedsReauth by remember { mutableStateOf(false) }
+    var mfaNotice by remember { mutableStateOf<String?>(null) }
+
+    // FCM & Notifications State
+    var notificationsGranted by remember { mutableStateOf(NotificationHelper.hasNotificationPermission(context)) }
+    var cachedFcmToken by remember { mutableStateOf(NotificationHelper.getCachedFcmToken(context)) }
+    val installDeviceId = remember { NotificationHelper.getOrCreateInstallDeviceId(context) }
+    var alertCategoryName by rememberSaveable { mutableStateOf(LegalAlertCategory.AUDIENCIA.name) }
+    var alertTitle by rememberSaveable { mutableStateOf("") }
+    var alertBody by rememberSaveable { mutableStateOf("") }
+    var alertDateTimeIso by rememberSaveable {
+        mutableStateOf("${SimpleDate.today().plusDays(1).formatIso()}T08:30")
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notificationsGranted = granted || NotificationHelper.hasNotificationPermission(context)
+        onSyncFcmToken(true)
+        cachedFcmToken = NotificationHelper.getCachedFcmToken(context)
+        if (!granted) {
+            onFeedback("Permiso de notificaciones denegado en Android. Puedes habilitarlo en Ajustes > Aplicaciones.")
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -434,9 +501,375 @@ private fun SecurityAndAuditTab(
             GoldNoticeBanner(
                 icon = Icons.Outlined.Security,
                 title = "Arquitectura Zero-Trust y Cumplimiento Paraguay",
-                body = "Autenticación con Google (CredentialManager), App Check activo, aislamiento por UID en Firestore (users/{uid}/...), hashing SHA-256 documental y anonimización preventiva (Art. 29 CNA / Ley 6083/18 y Ley 7593/2025).\n\nNota transparente de infraestructura: La exigencia de MFA global se habilita en la consola de Firebase Auth; las alertas automáticas en segundo plano sin abrir la app requieren Cloud Functions + FCM del lado servidor.",
+                body = "Autenticación con Google (CredentialManager), soporte de segundo factor SMS MFA, App Check activo, aislamiento por UID en Firestore (users/{uid}/...), hashing SHA-256 documental y anonimización preventiva (Art. 29 CNA / Ley 6083/18 y Ley 7593/2025).",
                 accentColor = StatusVerifiedColor
             )
+        }
+
+        // Tarjeta MFA SMS
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("mfa_security_card")
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Outlined.PhoneAndroid, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            Text("Autenticación Multifactor (MFA SMS)", style = MaterialTheme.typography.titleMedium)
+                        }
+                        GoldStatusBadge(
+                            label = if (enrolledFactors.isNotEmpty()) "${enrolledFactors.size} activo(s)" else "Opcional / Inactivo",
+                            color = if (enrolledFactors.isNotEmpty()) StatusVerifiedColor else StatusEstimatedColor
+                        )
+                    }
+
+                    Text(
+                        text = "Vincula un número paraguayo (+595...) o internacional en formato E.164 como segundo factor sobre Google Sign-In. Requiere Identity Platform y SMS (+595) habilitados en Firebase Console.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    enrolledFactors.forEach { factor ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(factor.displayName, style = MaterialTheme.typography.labelLarge)
+                                    Text(factor.phoneNumber, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        mfaBusy = true
+                                        scope.launch {
+                                            val res = FirebaseMfaManager.unenrollFactor(factor.uid)
+                                            mfaBusy = false
+                                            res.onSuccess {
+                                                enrolledFactors = FirebaseMfaManager.getEnrolledFactors()
+                                                mfaNotice = "Segundo factor desvinculado."
+                                            }.onFailure { err ->
+                                                if (err.cause is FirebaseAuthRecentLoginRequiredException || err.localizedMessage?.contains("reautentic", true) == true) {
+                                                    mfaNeedsReauth = true
+                                                }
+                                                mfaNotice = err.localizedMessage
+                                            }
+                                        }
+                                    },
+                                    enabled = !mfaBusy
+                                ) {
+                                    Text("Desvincular")
+                                }
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = mfaPhoneInput,
+                        onValueChange = { mfaPhoneInput = it },
+                        label = { Text("Número SMS E.164 (ej: +595981123456)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("mfa_phone_input")
+                    )
+
+                    OutlinedTextField(
+                        value = mfaLabelInput,
+                        onValueChange = { mfaLabelInput = it },
+                        label = { Text("Etiqueta del dispositivo") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (!mfaNotice.isNullOrBlank()) {
+                        Text(
+                            text = mfaNotice.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (mfaNotice.orEmpty().contains("habilita", true) || mfaNotice.orEmpty().contains("error", true) || mfaNotice.orEmpty().contains("inválid", true)) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            }
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                val activity = context as? Activity
+                                if (activity == null) {
+                                    mfaNotice = "Se requiere una Activity activa para enviar el código SMS."
+                                    return@Button
+                                }
+                                mfaBusy = true
+                                mfaNotice = null
+                                mfaNeedsReauth = false
+                                FirebaseMfaManager.sendEnrollmentSmsCode(
+                                    activity = activity,
+                                    phoneE164 = mfaPhoneInput,
+                                    credentialManager = credentialManager,
+                                    onResult = { result ->
+                                        result.onSuccess { dispatch ->
+                                            if (dispatch.autoCredential != null) {
+                                                scope.launch {
+                                                    val done = FirebaseMfaManager.completeEnrollment(
+                                                        verificationId = null,
+                                                        smsCode = null,
+                                                        autoCredential = dispatch.autoCredential,
+                                                        displayName = mfaLabelInput
+                                                    )
+                                                    mfaBusy = false
+                                                    done.onSuccess {
+                                                        enrolledFactors = FirebaseMfaManager.getEnrolledFactors()
+                                                        mfaVerificationId = null
+                                                        mfaOtpInput = ""
+                                                        mfaNotice = "MFA SMS verificado y activado en tu cuenta."
+                                                    }.onFailure { err ->
+                                                        if (err.cause is FirebaseAuthRecentLoginRequiredException || err.localizedMessage?.contains("reautentic", true) == true) {
+                                                            mfaNeedsReauth = true
+                                                        }
+                                                        mfaNotice = err.localizedMessage
+                                                    }
+                                                }
+                                            } else {
+                                                mfaBusy = false
+                                                mfaVerificationId = dispatch.verificationId
+                                                mfaNotice = "Código SMS enviado. Ingresa los 6 dígitos para confirmar el enrolamiento."
+                                            }
+                                        }.onFailure { err ->
+                                            mfaBusy = false
+                                            if (err.cause is FirebaseAuthRecentLoginRequiredException || err.localizedMessage?.contains("reautentic", true) == true) {
+                                                mfaNeedsReauth = true
+                                            }
+                                            mfaNotice = err.localizedMessage
+                                        }
+                                    }
+                                )
+                            },
+                            enabled = !mfaBusy,
+                            modifier = Modifier.weight(1f).testTag("mfa_send_sms_button")
+                        ) {
+                            Text(if (mfaBusy) "Enviando…" else "Enviar código SMS")
+                        }
+
+                        if (mfaNeedsReauth) {
+                            OutlinedButton(
+                                onClick = {
+                                    val activity = context as? Activity ?: return@OutlinedButton
+                                    mfaBusy = true
+                                    scope.launch {
+                                        val res = FirebaseMfaManager.reauthenticateWithGoogle(activity, credentialManager)
+                                        mfaBusy = false
+                                        res.onSuccess {
+                                            mfaNeedsReauth = false
+                                            mfaNotice = "Sesión Google reautenticada. Ahora vuelve a pulsar 'Enviar código SMS'."
+                                        }.onFailure { err ->
+                                            mfaNotice = err.localizedMessage
+                                        }
+                                    }
+                                },
+                                enabled = !mfaBusy,
+                                modifier = Modifier.testTag("mfa_reauth_button")
+                            ) {
+                                Text("Reautenticar")
+                            }
+                        }
+                    }
+
+                    if (mfaVerificationId != null) {
+                        OutlinedTextField(
+                            value = mfaOtpInput,
+                            onValueChange = { if (it.length <= 8) mfaOtpInput = it },
+                            label = { Text("Código SMS recibido") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("mfa_otp_input")
+                        )
+                        Button(
+                            onClick = {
+                                mfaBusy = true
+                                scope.launch {
+                                    val done = FirebaseMfaManager.completeEnrollment(
+                                        verificationId = mfaVerificationId,
+                                        smsCode = mfaOtpInput,
+                                        autoCredential = null,
+                                        displayName = mfaLabelInput
+                                    )
+                                    mfaBusy = false
+                                    done.onSuccess {
+                                        enrolledFactors = FirebaseMfaManager.getEnrolledFactors()
+                                        mfaVerificationId = null
+                                        mfaOtpInput = ""
+                                        mfaNotice = "Segundo factor SMS activado correctamente."
+                                    }.onFailure { err ->
+                                        mfaNotice = err.localizedMessage
+                                    }
+                                }
+                            },
+                            enabled = !mfaBusy && mfaOtpInput.trim().length >= 4,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("mfa_verify_enroll_button")
+                        ) {
+                            Text("Confirmar MFA SMS")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tarjeta Notificaciones FCM y Alertas Procesales
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("fcm_notifications_card")
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Outlined.NotificationsActive, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            Text("Notificaciones FCM y Alertas", style = MaterialTheme.typography.titleMedium)
+                        }
+                        GoldStatusBadge(
+                            label = if (notificationsGranted) "Permiso concedido" else "Permiso pendiente",
+                            color = if (notificationsGranted) StatusVerifiedColor else StatusPendingColor
+                        )
+                    }
+
+                    Text(
+                        text = "Dispositivo: $installDeviceId · Token FCM: ${cachedFcmToken?.let { "${it.take(12)}…" } ?: "sin sincronizar"}.\nLas alertas programadas aquí y al guardar plazos procesales usan clave anti-duplicados para despacho seguro vía Cloud Functions.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationsGranted) {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    notificationsGranted = NotificationHelper.hasNotificationPermission(context)
+                                    onSyncFcmToken(true)
+                                    cachedFcmToken = NotificationHelper.getCachedFcmToken(context)
+                                }
+                            },
+                            modifier = Modifier.weight(1f).testTag("fcm_permission_sync_button")
+                        ) {
+                            Text(if (notificationsGranted) "Sincronizar token FCM" else "Activar permisos y FCM")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        LegalAlertCategory.entries.forEach { cat ->
+                            FilterChip(
+                                selected = alertCategoryName == cat.name,
+                                onClick = { alertCategoryName = cat.name },
+                                label = { Text(cat.label) }
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = alertTitle,
+                        onValueChange = { alertTitle = it },
+                        label = { Text("Título de audiencia / tarea / alerta") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("alert_title_input")
+                    )
+                    OutlinedTextField(
+                        value = alertBody,
+                        onValueChange = { alertBody = it },
+                        label = { Text("Detalle o juzgado (opcional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = alertDateTimeIso,
+                        onValueChange = { alertDateTimeIso = it },
+                        label = { Text("Fecha/hora Paraguay (AAAA-MM-DDTHH:MM)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("alert_datetime_input")
+                    )
+
+                    OutlinedButton(
+                        onClick = {
+                            onScheduleNotification(
+                                LegalAlertCategory.safeFrom(alertCategoryName),
+                                alertTitle,
+                                alertBody,
+                                alertDateTimeIso
+                            )
+                            alertTitle = ""
+                            alertBody = ""
+                        },
+                        enabled = alertTitle.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth().testTag("schedule_notification_button")
+                    ) {
+                        Text("Programar alerta procesal con anti-duplicados")
+                    }
+
+                    if (scheduledNotifs.isNotEmpty()) {
+                        Text(
+                            text = "Alertas programadas (${scheduledNotifs.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        scheduledNotifs.take(8).forEach { notif ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("${notif.category} · ${notif.status}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                        Text(notif.title, style = MaterialTheme.typography.labelLarge)
+                                        Text("${notif.scheduledAtIso} (Asunción)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    if (notif.status == "PROGRAMADA") {
+                                        TextButton(onClick = { onCancelNotification(notif.id) }) {
+                                            Text("Cancelar")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         item {

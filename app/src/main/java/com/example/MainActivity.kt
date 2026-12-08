@@ -74,6 +74,7 @@ import com.example.data.ai.LegalAiService
 import com.example.data.ai.LegalTtsPlayer
 import com.example.data.local.LegalVectorDatabase
 import com.example.data.local.LegalVectorRepository
+import com.example.data.notifications.NotificationHelper
 import com.example.data.preferences.ThemePreferences
 import com.example.data.remote.LegalFirestoreRepository
 import com.example.data.remote.authStateFlow
@@ -113,6 +114,8 @@ class MainActivity : ComponentActivity() {
 
         // Obligatorio: App Check antes de Compose UI, ViewModels o llamadas Firebase
         configureAppCheck(this, intent)
+        NotificationHelper.ensureChannels(this)
+        val openedFromNotification = intent?.getStringExtra(NotificationHelper.EXTRA_TARGET_TAB) == "OPERATIONS"
 
         enableEdgeToEdge()
         val themePrefs = ThemePreferences(applicationContext)
@@ -126,6 +129,7 @@ class MainActivity : ComponentActivity() {
             LexiaPyTheme(darkTheme = isDarkTheme) {
                 LexiaAppRoot(
                     isDarkTheme = isDarkTheme,
+                    openOperationsOnStart = openedFromNotification,
                     onToggleTheme = {
                         scope.launch {
                             themePrefs.setDarkTheme(!isDarkTheme)
@@ -140,6 +144,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun LexiaAppRoot(
     isDarkTheme: Boolean,
+    openOperationsOnStart: Boolean,
     onToggleTheme: () -> Unit
 ) {
     val auth = Firebase.auth
@@ -159,6 +164,7 @@ private fun LexiaAppRoot(
                 currentUserId = user.uid,
                 userDisplayName = user.displayName ?: user.email.orEmpty(),
                 isDarkTheme = isDarkTheme,
+                openOperationsOnStart = openOperationsOnStart,
                 onToggleTheme = onToggleTheme
             )
         }
@@ -171,6 +177,7 @@ private fun LexiaAuthenticatedShell(
     currentUserId: String,
     userDisplayName: String,
     isDarkTheme: Boolean,
+    openOperationsOnStart: Boolean,
     onToggleTheme: () -> Unit
 ) {
     val context = LocalContext.current
@@ -215,10 +222,12 @@ private fun LexiaAuthenticatedShell(
     val chatViewModel: ChatViewModel = viewModel(key = "structured_$currentUserId")
     val structuredUiState by chatViewModel.uiState.collectAsStateWithLifecycle()
 
-    var currentTab by rememberSaveable { mutableStateOf(LexiaTab.DASHBOARD) }
+    var currentTab by rememberSaveable {
+        mutableStateOf(if (openOperationsOnStart) LexiaTab.OPERATIONS else LexiaTab.DASHBOARD)
+    }
     var workshopSubTab by rememberSaveable { mutableIntStateOf(0) }
     var librarySubTab by rememberSaveable { mutableIntStateOf(0) }
-    var operationsSubTab by rememberSaveable { mutableIntStateOf(0) }
+    var operationsSubTab by rememberSaveable { mutableIntStateOf(if (openOperationsOnStart) 3 else 0) }
     var isStructuredMode by rememberSaveable { mutableStateOf(false) }
     var prefilledChatPrompt by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -231,7 +240,14 @@ private fun LexiaAuthenticatedShell(
     val deadlinesState by viewModel.deadlinesState.collectAsStateWithLifecycle()
     val corpusReviewsState by viewModel.corpusReviewsState.collectAsStateWithLifecycle()
     val auditLogsState by viewModel.auditLogsState.collectAsStateWithLifecycle()
+    val scheduledNotificationsState by viewModel.scheduledNotificationsState.collectAsStateWithLifecycle()
     val localChunks by viewModel.localChunks.collectAsStateWithLifecycle()
+
+    LaunchedEffect(currentUserId) {
+        if (NotificationHelper.hasNotificationPermission(context)) {
+            viewModel.syncFcmDeviceToken(context, showFeedback = false)
+        }
+    }
 
     val streamingState by viewModel.streamingState.collectAsStateWithLifecycle()
     val selectedMode by viewModel.selectedMode.collectAsStateWithLifecycle()
@@ -329,7 +345,10 @@ private fun LexiaAuthenticatedShell(
                                 signOutUser(
                                     credentialManager = credentialManager,
                                     scope = scope,
-                                    onBeforeSignOut = { viewModel.stopAllAudio() }
+                                    onBeforeSignOut = {
+                                        viewModel.stopAllAudio()
+                                        viewModel.unregisterDeviceBeforeSignOut(context)
+                                    }
                                 )
                             },
                             modifier = Modifier.testTag("sign_out_button")
@@ -461,8 +480,8 @@ private fun LexiaAuthenticatedShell(
                                     onSendStructuredPrompt = { prompt ->
                                         chatViewModel.sendLegalQuery(prompt, selectedFuero)
                                     },
-                                    onRetryStructured = {
-                                        chatViewModel.retryLastQuery(selectedFuero)
+                                    onRetryStructured = { preferLite ->
+                                        chatViewModel.retryLastQuery(selectedFuero, preferLite)
                                     },
                                     onClearStructuredConversation = {
                                         chatViewModel.clearConversation()
@@ -474,6 +493,8 @@ private fun LexiaAuthenticatedShell(
                                     onSelectConversation = viewModel::selectConversation,
                                     onNewConversation = viewModel::startNewConversation,
                                     onSendPrompt = viewModel::sendChatPrompt,
+                                    onRetryChat = viewModel::retryLastChatPrompt,
+                                    onEditFailedChatPrompt = viewModel::consumeFailedChatPrompt,
                                     onToggleTts = viewModel::toggleSpeechForMessage,
                                     onSaveCitation = { title, fuero, srcName, srcUrl, excerpt ->
                                         viewModel.saveCitation(title, fuero, srcName, srcUrl, excerpt)
@@ -550,6 +571,7 @@ private fun LexiaAuthenticatedShell(
                                     casesState = casesState,
                                     deadlinesState = deadlinesState,
                                     auditLogsState = auditLogsState,
+                                    scheduledNotificationsState = scheduledNotificationsState,
                                     probeResults = portalProbeResults,
                                     probingPortalId = probingPortalId,
                                     congressProbe = congressProbeState,
@@ -564,6 +586,9 @@ private fun LexiaAuthenticatedShell(
                                         prefilledChatPrompt = prompt
                                         currentTab = LexiaTab.CHAT
                                     },
+                                    onSyncFcmToken = { show -> viewModel.syncFcmDeviceToken(context, show) },
+                                    onScheduleNotification = viewModel::scheduleCustomNotification,
+                                    onCancelNotification = viewModel::cancelNotification,
                                     onExportWorkspaceJson = { viewModel.exportWorkspaceJson(userDisplayName) },
                                     onFeedback = { msg ->
                                         scope.launch { snackbarHostState.showSnackbar(msg) }

@@ -151,6 +151,32 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidMessagingDevice(data, userId, deviceId) {
+      return data.userId is string && data.userId == userId &&
+             data.deviceId is string && data.deviceId == deviceId &&
+             data.fcmToken is string && data.fcmToken.size() >= 1 && data.fcmToken.size() <= 512 &&
+             data.platform == 'ANDROID' &&
+             data.appVersion is string && data.appVersion.size() >= 1 && data.appVersion.size() <= 32 &&
+             data.notificationsEnabled is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidScheduledNotification(data, userId, notificationId) {
+      return data.userId is string && data.userId == userId &&
+             data.dedupKey is string && data.dedupKey == notificationId &&
+             data.category in ['VENCIMIENTO', 'AUDIENCIA', 'TAREA', 'ALERTA'] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+             data.body is string && data.body.size() >= 1 && data.body.size() <= 600 &&
+             data.resourceId is string && data.resourceId.size() <= 128 &&
+             data.scheduledAtIso is string && data.scheduledAtIso.size() >= 10 && data.scheduledAtIso.size() <= 40 &&
+             data.scheduledEpochMs is int && data.scheduledEpochMs >= 0 &&
+             data.status in ['PROGRAMADA', 'ENVIADA', 'CANCELADA', 'ERROR'] &&
+             data.sentCount is int && data.sentCount >= 0 && data.sentCount <= 10 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     match /users/{userId} {
       allow read, write: if false;
 
@@ -312,6 +338,53 @@ service cloud.firestore {
         // Audit logs are append-only once written to preserve forensic integrity
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(logId);
+      }
+
+      match /devices/{deviceId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(deviceId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(deviceId) &&
+                         incoming().keys().hasAll(['userId', 'deviceId', 'fcmToken', 'platform', 'appVersion', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'deviceId', 'fcmToken', 'platform', 'appVersion', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
+                         isValidMessagingDevice(incoming(), userId, deviceId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(deviceId) &&
+                         isValidMessagingDevice(incoming(), userId, deviceId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().deviceId == existing().deviceId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['fcmToken', 'platform', 'appVersion', 'notificationsEnabled', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(deviceId);
+      }
+
+      match /scheduledNotifications/{notificationId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(notificationId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(notificationId) &&
+                         incoming().keys().hasAll(['userId', 'dedupKey', 'category', 'title', 'body', 'resourceId', 'scheduledAtIso', 'scheduledEpochMs', 'status', 'sentCount', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'dedupKey', 'category', 'title', 'body', 'resourceId', 'scheduledAtIso', 'scheduledEpochMs', 'status', 'sentCount', 'createdAt', 'updatedAt']) &&
+                         isValidScheduledNotification(incoming(), userId, notificationId) &&
+                         incoming().sentCount == 0 &&
+                         incoming().status == 'PROGRAMADA';
+
+        allow update: if isOwner(userId) &&
+                         isValidId(notificationId) &&
+                         isValidScheduledNotification(incoming(), userId, notificationId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().dedupKey == existing().dedupKey &&
+                         incoming().category == existing().category &&
+                         incoming().resourceId == existing().resourceId &&
+                         incoming().sentCount == existing().sentCount &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'scheduledAtIso', 'scheduledEpochMs', 'status', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(notificationId);
       }
     }
   }

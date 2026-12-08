@@ -24,15 +24,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Article
 import androidx.compose.material.icons.outlined.Balance
 import androidx.compose.material.icons.outlined.BookmarkAdd
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,7 +60,8 @@ fun StructuredChatPanel(
     uiState: ChatUiState,
     ttsState: TtsPlaybackState,
     onPickStarter: (String) -> Unit,
-    onRetry: () -> Unit,
+    onRetry: (preferLite: Boolean) -> Unit,
+    onEditFailedQuery: (String) -> Unit,
     onToggleTts: (String, String) -> Unit,
     onSaveCitation: (title: String, sourceName: String, excerpt: String) -> Unit,
     modifier: Modifier = Modifier
@@ -173,24 +177,54 @@ fun StructuredChatPanel(
                                 .fillMaxWidth()
                                 .testTag("structured_error_card")
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier.padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = uiState.message,
-                                    color = MaterialTheme.colorScheme.error,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.weight(1f)
+                                    text = if (uiState.isQuotaExceeded) {
+                                        "Cuota excedida (HTTP 429) en Dictamen Estructurado"
+                                    } else {
+                                        "Error en Dictamen Estructurado"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.error
                                 )
-                                TextButton(
-                                    onClick = onRetry,
-                                    modifier = Modifier.testTag("structured_retry_button")
+                                Text(
+                                    text = uiState.message,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Reintentar")
+                                    Button(
+                                        onClick = { onRetry(false) },
+                                        modifier = Modifier.testTag("structured_retry_button")
+                                    ) {
+                                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Reintentar")
+                                    }
+                                    if (uiState.isQuotaExceeded) {
+                                        OutlinedButton(
+                                            onClick = { onRetry(true) },
+                                            modifier = Modifier.testTag("structured_retry_lite_button")
+                                        ) {
+                                            Text("Modelo ligero")
+                                        }
+                                    }
+                                    if (uiState.failedQuery.isNotBlank()) {
+                                        TextButton(
+                                            onClick = { onEditFailedQuery(uiState.failedQuery) },
+                                            modifier = Modifier.testTag("structured_edit_failed_button")
+                                        ) {
+                                            Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Editar")
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -9,11 +9,8 @@ import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.PublicPreviewAPI
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ResponseModality
 import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.SpeechConfig
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.Tool
@@ -24,6 +21,7 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -110,32 +108,29 @@ data class ResearchDossierResult(
     val modelUsed: String
 )
 
+class LegalAiQuotaOrServiceException(
+    val failureKind: AiFailureKind,
+    val attemptedModels: List<String>,
+    override val message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
 @OptIn(PublicPreviewAPI::class)
 class LegalAiService {
 
     companion object {
         private const val TAG = "LegalAiService"
-        private const val PRIMARY_TIMEOUT_MS = 25_000L
-        private const val FALLBACK_TIMEOUT_MS = 35_000L
+        private const val PRIMARY_TIMEOUT_MS = 22_000L
+        private const val FALLBACK_TIMEOUT_MS = 20_000L
+        private const val TERTIARY_TIMEOUT_MS = 18_000L
         private const val TTS_TIMEOUT_MS = 45_000L
+        private const val BACKOFF_FIRST_MS = 1_100L
+        private const val BACKOFF_SECOND_MS = 1_600L
 
         const val MODEL_PRIMARY = "gemini-4-hydrogen"
         const val MODEL_FALLBACK = "gemini-3.5-flash-lite"
+        const val MODEL_TERTIARY = "gemini-3.8-flash"
         const val MODEL_TTS = "gemini-3.1-flash-tts-preview"
-
-        private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-        private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-        private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-            "unavailable",
-            "overloaded",
-            "high demand",
-            "resource exhausted",
-            "resource_exhausted",
-            "quota",
-            "rate limit",
-            "too many requests",
-            "deadline exceeded"
-        )
 
         private val CORPORATE_GOLD_SYSTEM_PROMPT = """
             Eres Corporate Gold, una inteligencia jurídica de élite para abogados, escribanos, estudiantes avanzados y estudios jurídicos de la República del Paraguay.
@@ -149,36 +144,74 @@ class LegalAiService {
         """.trimIndent()
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
+    private data class ModelAttempt(
+        val label: String,
+        val model: GenerativeModel,
+        val timeoutMs: Long
+    )
+
+    private suspend fun <T> runWithControlledFailover(
+        attempts: List<ModelAttempt>,
+        block: suspend (GenerativeModel, String) -> T
+    ): T {
+        val attemptedLabels = mutableListOf<String>()
+        var lastError: Throwable? = null
+
+        attempts.forEachIndexed { index, attempt ->
+            currentCoroutineContext().ensureActive()
+            attemptedLabels.add(attempt.label)
+            try {
+                return withTimeout(attempt.timeoutMs) {
+                    block(attempt.model, attempt.label)
+                }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                lastError = e
+                Log.w(TAG, "Model ${attempt.label} timed out after ${attempt.timeoutMs}ms", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (!AiResiliencePolicy.isRetryableOrFailover(e)) {
+                    throw LegalAiQuotaOrServiceException(
+                        failureKind = AiResiliencePolicy.classifyFailure(e),
+                        attemptedModels = attemptedLabels.toList(),
+                        message = AiResiliencePolicy.formatSpanishError(e, attemptedLabels),
+                        cause = e
+                    )
+                }
+                Log.w(TAG, "Model ${attempt.label} transient failure (${AiResiliencePolicy.classifyFailure(e)}): ${e.message}")
             }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { it in message }
+
+            if (index < attempts.lastIndex) {
+                val backoffMs = if (index == 0) BACKOFF_FIRST_MS else BACKOFF_SECOND_MS
+                delay(backoffMs)
+            }
         }
-        return false
+
+        val finalError = lastError ?: IllegalStateException("Sin respuesta de los modelos configurados.")
+        throw LegalAiQuotaOrServiceException(
+            failureKind = AiResiliencePolicy.classifyFailure(finalError),
+            attemptedModels = attemptedLabels.toList(),
+            message = AiResiliencePolicy.formatSpanishError(finalError, attemptedLabels),
+            cause = finalError
+        )
     }
 
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
+        tertiary: GenerativeModel? = null,
         block: suspend (GenerativeModel, String) -> T
     ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, MODEL_PRIMARY) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over to $MODEL_FALLBACK", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model transient error; failing over to $MODEL_FALLBACK: ${e.message}")
+        val list = buildList {
+            add(ModelAttempt(MODEL_PRIMARY, primary, PRIMARY_TIMEOUT_MS))
+            add(ModelAttempt(MODEL_FALLBACK, fallback, FALLBACK_TIMEOUT_MS))
+            if (tertiary != null) {
+                add(ModelAttempt(MODEL_TERTIARY, tertiary, TERTIARY_TIMEOUT_MS))
+            }
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback, MODEL_FALLBACK) }
+        return runWithControlledFailover(list, block)
     }
 
     private fun buildTextModel(
@@ -234,6 +267,9 @@ class LegalAiService {
     private val fallbackTextModel by lazy {
         buildTextModel(MODEL_FALLBACK, ThinkingLevel.MINIMAL, useSearchGrounding = false)
     }
+    private val tertiaryTextModel by lazy {
+        buildTextModel(MODEL_TERTIARY, ThinkingLevel.LOW, useSearchGrounding = false)
+    }
     private val fastQueryModel by lazy {
         Firebase.ai.generativeModel(
             modelName = MODEL_FALLBACK,
@@ -279,18 +315,35 @@ class LegalAiService {
         vectorContext: List<VectorSearchMatch>,
         conversationHistory: List<Pair<String, String>>,
         attachedDocumentTitle: String? = null,
-        attachedDocumentText: String? = null
+        attachedDocumentText: String? = null,
+        preferLiteModel: Boolean = false
     ): Flow<AiStreamChunk> = flow {
-        val useGrounding = mode == LegalQueryMode.RESPUESTA_FUNDAMENTADA ||
-            mode == LegalQueryMode.INVESTIGACION_PROFUNDA ||
-            mode == LegalQueryMode.SEARCH_GROUNDING
-        val primary = when {
-            mode == LegalQueryMode.INVESTIGACION_PROFUNDA || mode == LegalQueryMode.HIGH_THINKING ->
-                primaryDeepResearchModel
-            useGrounding -> primaryGroundedModel
-            else -> primaryTextModel
+        val useGrounding = !preferLiteModel && (
+            mode == LegalQueryMode.RESPUESTA_FUNDAMENTADA ||
+                mode == LegalQueryMode.INVESTIGACION_PROFUNDA ||
+                mode == LegalQueryMode.SEARCH_GROUNDING
+            )
+        val attemptChain = when {
+            preferLiteModel -> listOf(
+                ModelAttempt("$MODEL_FALLBACK (modo ligero)", fallbackTextModel, FALLBACK_TIMEOUT_MS),
+                ModelAttempt("$MODEL_TERTIARY (respaldo)", tertiaryTextModel, TERTIARY_TIMEOUT_MS)
+            )
+            mode == LegalQueryMode.INVESTIGACION_PROFUNDA || mode == LegalQueryMode.HIGH_THINKING -> listOf(
+                ModelAttempt("$MODEL_PRIMARY (Alto)", primaryDeepResearchModel, PRIMARY_TIMEOUT_MS),
+                ModelAttempt("$MODEL_FALLBACK (Web)", fallbackGroundedModel, FALLBACK_TIMEOUT_MS),
+                ModelAttempt("$MODEL_FALLBACK (corpus local)", fallbackTextModel, TERTIARY_TIMEOUT_MS)
+            )
+            useGrounding -> listOf(
+                ModelAttempt(MODEL_PRIMARY, primaryGroundedModel, PRIMARY_TIMEOUT_MS),
+                ModelAttempt("$MODEL_FALLBACK (Web)", fallbackGroundedModel, FALLBACK_TIMEOUT_MS),
+                ModelAttempt("$MODEL_FALLBACK (corpus local)", fallbackTextModel, TERTIARY_TIMEOUT_MS)
+            )
+            else -> listOf(
+                ModelAttempt(MODEL_PRIMARY, primaryTextModel, PRIMARY_TIMEOUT_MS),
+                ModelAttempt(MODEL_FALLBACK, fallbackTextModel, FALLBACK_TIMEOUT_MS),
+                ModelAttempt(MODEL_TERTIARY, tertiaryTextModel, TERTIARY_TIMEOUT_MS)
+            )
         }
-        val fallback = if (useGrounding) fallbackGroundedModel else fallbackTextModel
 
         val modeInstruction = when (mode) {
             LegalQueryMode.RESPUESTA_FUNDAMENTADA, LegalQueryMode.SEARCH_GROUNDING ->
@@ -350,7 +403,7 @@ class LegalAiService {
             collectedSources.add("Adjunto: $attachedDocumentTitle")
         }
 
-        val result = runWithFallback(primary, fallback) { model, activeModelName ->
+        val result = runWithControlledFailover(attemptChain) { model, activeModelName ->
             val accumulated = StringBuilder()
             val thinkingAccumulated = StringBuilder()
             val chat = model.startChat(history = historyContents)
@@ -532,7 +585,7 @@ class LegalAiService {
                 }
             )
         }
-        return runWithFallback(primaryTextModel, fallbackTextModel) { model, modelName ->
+        return runWithFallback(primaryTextModel, fallbackTextModel, tertiaryTextModel) { model, modelName ->
             val buf = StringBuilder()
             model.generateContentStream(promptContent).collect { chunk ->
                 buf.append(chunk.text.orEmpty())

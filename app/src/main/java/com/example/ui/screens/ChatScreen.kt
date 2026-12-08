@@ -35,15 +35,18 @@ import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -55,6 +58,7 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -105,7 +109,7 @@ fun ChatScreen(
     isStructuredMode: Boolean,
     onToggleStructuredMode: (Boolean) -> Unit,
     onSendStructuredPrompt: (String) -> Unit,
-    onRetryStructured: () -> Unit,
+    onRetryStructured: (preferLite: Boolean) -> Unit,
     onClearStructuredConversation: () -> Unit,
     onClearPrefilledPrompt: () -> Unit,
     onSelectMode: (LegalQueryMode) -> Unit,
@@ -114,6 +118,8 @@ fun ChatScreen(
     onSelectConversation: (ConversationRecord) -> Unit,
     onNewConversation: () -> Unit,
     onSendPrompt: (String) -> Unit,
+    onRetryChat: (preferLite: Boolean) -> Unit,
+    onEditFailedChatPrompt: () -> String?,
     onToggleTts: (String, String) -> Unit,
     onSaveCitation: (title: String, fuero: String, sourceName: String, sourceUrl: String, excerpt: String) -> Unit,
     onCopyFeedback: (String) -> Unit
@@ -339,6 +345,7 @@ fun ChatScreen(
                     ttsState = ttsState,
                     onPickStarter = { inputText = it },
                     onRetry = onRetryStructured,
+                    onEditFailedQuery = { failed -> inputText = failed },
                     onToggleTts = onToggleTts,
                     onSaveCitation = { title, sourceName, excerpt ->
                         onSaveCitation(
@@ -435,15 +442,67 @@ fun ChatScreen(
                                         Surface(
                                             color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
                                             shape = MaterialTheme.shapes.medium,
-                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
-                                            modifier = Modifier.fillMaxWidth()
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("chat_streaming_error_card")
                                         ) {
-                                            Text(
-                                                text = streamingState.message,
-                                                color = MaterialTheme.colorScheme.error,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                modifier = Modifier.padding(14.dp)
-                                            )
+                                            Column(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (streamingState.isQuotaExceeded) {
+                                                        "Límite de cuota / tráfico Gemini (429)"
+                                                    } else {
+                                                        "No se pudo completar la respuesta"
+                                                    },
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                                Text(
+                                                    text = streamingState.message,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    style = MaterialTheme.typography.bodySmall
+                                                )
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Button(
+                                                        onClick = { onRetryChat(false) },
+                                                        modifier = Modifier.testTag("chat_retry_button")
+                                                    ) {
+                                                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                        Text("Reintentar")
+                                                    }
+                                                    if (streamingState.isQuotaExceeded) {
+                                                        OutlinedButton(
+                                                            onClick = { onRetryChat(true) },
+                                                            modifier = Modifier.testTag("chat_retry_lite_button")
+                                                        ) {
+                                                            Text("Modo ligero")
+                                                        }
+                                                    }
+                                                    TextButton(
+                                                        onClick = {
+                                                            val restored = onEditFailedChatPrompt()
+                                                            if (!restored.isNullOrBlank()) {
+                                                                inputText = restored
+                                                            } else if (streamingState.failedPrompt.isNotBlank()) {
+                                                                inputText = streamingState.failedPrompt
+                                                            }
+                                                        },
+                                                        modifier = Modifier.testTag("chat_edit_failed_button")
+                                                    ) {
+                                                        Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                        Text("Editar")
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

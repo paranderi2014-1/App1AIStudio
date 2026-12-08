@@ -20,8 +20,6 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    manifestPlaceholders["MAPS_API_KEY"] =
-      project.findProperty("MAPS_API_KEY")?.toString() ?: "MY_MAPS_API_KEY"
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -72,6 +70,14 @@ android {
   }
 }
 
+androidComponents {
+  onVariants { variant ->
+    variant.hostTests.values.forEach { hostTest ->
+      hostTest.manifestPlaceholders.put("MAPS_API_KEY", "UNIT_TEST_MAPS_API_KEY")
+    }
+  }
+}
+
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
 // to match the convention used in Web projects.
 secrets {
@@ -112,6 +118,7 @@ dependencies {
   implementation(libs.firebase.ai)
   implementation(libs.firebase.firestore)
   implementation(libs.firebase.auth)
+  implementation(libs.firebase.messaging)
   implementation(libs.androidx.credentials)
   implementation(libs.androidx.credentials.play.services)
   implementation(libs.googleid)

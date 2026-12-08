@@ -209,3 +209,90 @@ test("Corpus validation records enforce publication gate fields and audit logs a
     })
   );
 });
+
+test("Owner can register FCM device and schedule deduplicated notifications; cross-user and spoofing denied", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+
+  const devRef = aliceDb.collection("users").doc(ALICE_UID).collection("devices").doc("and_device_01");
+  await assertSucceeds(
+    devRef.set({
+      userId: ALICE_UID,
+      deviceId: "and_device_01",
+      fcmToken: "fcm_token_sample_xyz_123456",
+      platform: "ANDROID",
+      appVersion: "1.0",
+      notificationsEnabled: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Update token keeping immutable userId/deviceId/createdAt
+  await assertSucceeds(
+    devRef.update({
+      fcmToken: "fcm_token_rotated_987654",
+      notificationsEnabled: false,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Cross-user read on device denied
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("devices").get());
+
+  // Scheduled notification with deterministic dedupKey
+  const notifId = "notif_vencimiento_48h_abc12345";
+  const notifRef = aliceDb.collection("users").doc(ALICE_UID).collection("scheduledNotifications").doc(notifId);
+  await assertSucceeds(
+    notifRef.set({
+      userId: ALICE_UID,
+      dedupKey: notifId,
+      category: "VENCIMIENTO",
+      title: "Vencimiento en 48 hs: Contestación",
+      body: "Fuero Civil CPC · Gracia 09:00",
+      resourceId: "dl_01",
+      scheduledAtIso: "2027-02-02T08:00",
+      scheduledEpochMs: 1801555200000,
+      status: "PROGRAMADA",
+      sentCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Client cannot spoof sentCount on update
+  await assertFails(
+    notifRef.update({
+      sentCount: 1,
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+
+  // Owner can cancel notification
+  await assertSucceeds(
+    notifRef.update({
+      status: "CANCELADA",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Cross-user write denied
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("scheduledNotifications").doc("notif_bad").set({
+      userId: ALICE_UID,
+      dedupKey: "notif_bad",
+      category: "ALERTA",
+      title: "Alerta ajena",
+      body: "No permitido",
+      resourceId: "x",
+      scheduledAtIso: "2027-02-02T08:00",
+      scheduledEpochMs: 1801555200000,
+      status: "PROGRAMADA",
+      sentCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+

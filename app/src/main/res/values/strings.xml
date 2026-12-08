@@ -34,5 +34,6 @@
     <string name="sources_header">Directorio Institucional de Fuentes (Paraguay)</string>
     <string name="courts_header">Circunscripciones y Sedes Judiciales</string>
     <string name="courts_search_hint">Filtrar por ciudad, sede o circunscripción…</string>
-    <string name="courts_missing_maps_key">Configura MAPS_API_KEY en el panel Secrets de AI Studio para visualizar el mapa interactivo.</string>
+    <string name="courts_missing_maps_key">Falta configurar MAPS_API_KEY en el panel Secrets de AI Studio (actualmente solo existen GEMINI_API_KEY y FIREBASE_API_KEY). El mapa interactivo se activará al agregarla.</string>
+    <string name="default_notification_channel_id" translatable="false">cg_deadlines_high</string>
 </resources>

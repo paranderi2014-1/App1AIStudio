@@ -3,13 +3,12 @@ package com.example.ui
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ai.AiResiliencePolicy
+import com.example.data.ai.LegalAiQuotaOrServiceException
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
@@ -17,6 +16,7 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,7 +34,8 @@ data class StructuredLegalAnswer(
     val nivelConfiabilidad: String = "Requiere cotejo oficial",
     val requiereCotejo: Boolean = true,
     val abstencionMotivo: String = "",
-    val advertenciaAcademica: String
+    val advertenciaAcademica: String,
+    val modelUsed: String = "gemini-4-hydrogen"
 )
 
 data class StructuredChatMessage(
@@ -50,7 +51,9 @@ sealed interface ChatUiState {
     data class Success(val messages: List<StructuredChatMessage>) : ChatUiState
     data class Error(
         val message: String,
-        val previousMessages: List<StructuredChatMessage>
+        val previousMessages: List<StructuredChatMessage>,
+        val isQuotaExceeded: Boolean = false,
+        val failedQuery: String = ""
     ) : ChatUiState
 }
 
@@ -60,15 +63,12 @@ class ChatViewModel : ViewModel() {
         const val TAG = "ChatViewModel"
         const val PRIMARY_MODEL = "gemini-4-hydrogen"
         const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-        const val PRIMARY_TIMEOUT_MS = 25_000L
-        const val FALLBACK_TIMEOUT_MS = 35_000L
-
-        val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
-        val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
-        val TRANSIENT_PHRASES = listOf(
-            "unavailable", "overloaded", "high demand", "resource exhausted",
-            "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
-        )
+        const val TERTIARY_MODEL = "gemini-3.8-flash"
+        const val PRIMARY_TIMEOUT_MS = 22_000L
+        const val FALLBACK_TIMEOUT_MS = 20_000L
+        const val TERTIARY_TIMEOUT_MS = 18_000L
+        const val BACKOFF_FIRST_MS = 1_100L
+        const val BACKOFF_SECOND_MS = 1_600L
     }
 
     private val legalResponseSchema = Schema.obj(
@@ -122,6 +122,7 @@ class ChatViewModel : ViewModel() {
 
     private val primaryModel by lazy { buildStructuredModel(PRIMARY_MODEL, ThinkingLevel.LOW) }
     private val fallbackModel by lazy { buildStructuredModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL) }
+    private val tertiaryModel by lazy { buildStructuredModel(TERTIARY_MODEL, ThinkingLevel.LOW) }
 
     private val conversationContents = mutableListOf<com.google.firebase.ai.type.Content>()
     private val messageHistory = mutableListOf<StructuredChatMessage>()
@@ -143,15 +144,19 @@ class ChatViewModel : ViewModel() {
         lastFailedPrompt = query
 
         executeStructuredCall(
-            promptForModel = "Fuero / Materia: $fuero\nConsulta jurídica profesional: $query"
+            rawUserQuery = query,
+            promptForModel = "Fuero / Materia: $fuero\nConsulta jurídica profesional: $query",
+            preferLite = false
         )
     }
 
-    fun retryLastQuery(fuero: String = "General") {
+    fun retryLastQuery(fuero: String = "General", preferLite: Boolean = false) {
         val retryPrompt = lastFailedPrompt ?: return
         if (_uiState.value is ChatUiState.Loading) return
         executeStructuredCall(
-            promptForModel = "Fuero / Materia: $fuero\nConsulta jurídica profesional: $retryPrompt"
+            rawUserQuery = retryPrompt,
+            promptForModel = "Fuero / Materia: $fuero\nConsulta jurídica profesional: $retryPrompt",
+            preferLite = preferLite
         )
     }
 
@@ -162,17 +167,12 @@ class ChatViewModel : ViewModel() {
         _uiState.value = ChatUiState.Idle
     }
 
-    private fun isTransientFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
-            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) || TRANSIENT_PHRASES.any { it in msg }
-        }
-        return false
-    }
+    private data class Attempt(val name: String, val model: GenerativeModel, val timeoutMs: Long)
 
-    private suspend fun runStreamingWithFallback(promptForModel: String): String {
+    private suspend fun runStreamingWithFallback(
+        promptForModel: String,
+        preferLite: Boolean
+    ): Pair<String, String> {
         val historySnapshot = conversationContents.takeLast(8)
         suspend fun streamOnce(model: GenerativeModel): String {
             val chat = model.startChat(history = historySnapshot)
@@ -183,30 +183,74 @@ class ChatViewModel : ViewModel() {
             return buf.toString()
         }
 
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { streamOnce(primaryModel) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary structured model timed out; failing over to $FALLBACK_MODEL", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientFailure(e)) throw e
-            Log.w(TAG, "Primary structured model transient error; failing over", e)
+        val attempts = if (preferLite) {
+            listOf(
+                Attempt(FALLBACK_MODEL, fallbackModel, FALLBACK_TIMEOUT_MS),
+                Attempt(TERTIARY_MODEL, tertiaryModel, TERTIARY_TIMEOUT_MS)
+            )
+        } else {
+            listOf(
+                Attempt(PRIMARY_MODEL, primaryModel, PRIMARY_TIMEOUT_MS),
+                Attempt(FALLBACK_MODEL, fallbackModel, FALLBACK_TIMEOUT_MS),
+                Attempt(TERTIARY_MODEL, tertiaryModel, TERTIARY_TIMEOUT_MS)
+            )
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { streamOnce(fallbackModel) }
+
+        val attempted = mutableListOf<String>()
+        var lastError: Throwable? = null
+
+        attempts.forEachIndexed { idx, attempt ->
+            currentCoroutineContext().ensureActive()
+            attempted.add(attempt.name)
+            try {
+                val json = withTimeout(attempt.timeoutMs) { streamOnce(attempt.model) }
+                return json to attempt.name
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                lastError = e
+                Log.w(TAG, "Structured model ${attempt.name} timed out", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (!AiResiliencePolicy.isRetryableOrFailover(e)) {
+                    throw LegalAiQuotaOrServiceException(
+                        failureKind = AiResiliencePolicy.classifyFailure(e),
+                        attemptedModels = attempted.toList(),
+                        message = AiResiliencePolicy.formatSpanishError(e, attempted),
+                        cause = e
+                    )
+                }
+                Log.w(TAG, "Structured model ${attempt.name} transient error: ${e.message}")
+            }
+            if (idx < attempts.lastIndex) {
+                delay(if (idx == 0) BACKOFF_FIRST_MS else BACKOFF_SECOND_MS)
+            }
+        }
+
+        val err = lastError ?: IllegalStateException("Sin respuesta del modelo.")
+        throw LegalAiQuotaOrServiceException(
+            failureKind = AiResiliencePolicy.classifyFailure(err),
+            attemptedModels = attempted.toList(),
+            message = AiResiliencePolicy.formatSpanishError(err, attempted),
+            cause = err
+        )
     }
 
-    private fun executeStructuredCall(promptForModel: String) {
+    private fun executeStructuredCall(
+        rawUserQuery: String,
+        promptForModel: String,
+        preferLite: Boolean
+    ) {
         viewModelScope.launch {
             _uiState.value = ChatUiState.Loading(messageHistory.toList())
             try {
-                val jsonString = runStreamingWithFallback(promptForModel)
+                val (jsonString, usedModel) = runStreamingWithFallback(promptForModel, preferLite)
                 if (jsonString.isBlank()) {
                     throw IllegalStateException("El modelo devolvió una respuesta JSON vacía.")
                 }
 
-                val parsed = parseStructuredAnswer(jsonString)
+                val parsed = parseStructuredAnswer(jsonString).copy(modelUsed = usedModel)
                 val summary = buildPlainSummary(parsed)
                 conversationContents.add(content("user") { text(promptForModel) })
                 conversationContents.add(content("model") { text(summary) })
@@ -220,19 +264,19 @@ class ChatViewModel : ViewModel() {
                 messageHistory.add(assistantMsg)
                 lastFailedPrompt = null
                 _uiState.value = ChatUiState.Success(messageHistory.toList())
-            } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Structured legal query timed out after fallback", e)
-                _uiState.value = ChatUiState.Error(
-                    message = "La consulta superó el tiempo límite (25s + 35s de respaldo). Intenta nuevamente.",
-                    previousMessages = messageHistory.toList()
-                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Structured legal query failed", e)
+                val failureKind = (e as? LegalAiQuotaOrServiceException)?.failureKind
+                    ?: AiResiliencePolicy.classifyFailure(e)
+                val spanishMsg = (e as? LegalAiQuotaOrServiceException)?.message
+                    ?: AiResiliencePolicy.formatSpanishError(e)
                 _uiState.value = ChatUiState.Error(
-                    message = e.localizedMessage ?: "No se pudo procesar el dictamen jurídico estructurado.",
-                    previousMessages = messageHistory.toList()
+                    message = spanishMsg,
+                    previousMessages = messageHistory.toList(),
+                    isQuotaExceeded = failureKind == com.example.data.ai.AiFailureKind.QUOTA_EXCEEDED,
+                    failedQuery = rawUserQuery
                 )
             }
         }

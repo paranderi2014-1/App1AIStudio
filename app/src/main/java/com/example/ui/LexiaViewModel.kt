@@ -1,8 +1,12 @@
 package com.example.ui
 
+import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ai.AiFailureKind
+import com.example.data.ai.AiResiliencePolicy
+import com.example.data.ai.LegalAiQuotaOrServiceException
 import com.example.data.ai.LegalAiService
 import com.example.data.ai.LegalTtsPlayer
 import com.example.data.ai.ResearchDossierResult
@@ -12,6 +16,10 @@ import com.example.data.legal.SimpleDate
 import com.example.data.local.LegalChunkEntity
 import com.example.data.local.LegalVectorRepository
 import com.example.data.local.VectorSearchMatch
+import com.example.data.notifications.LegalAlertCategory
+import com.example.data.notifications.LegalNotificationPlanner
+import com.example.data.notifications.NotificationHelper
+import com.example.data.notifications.PlannedNotificationSpec
 import com.example.data.remote.AuditEventRecord
 import com.example.data.remote.ChatMessageRecord
 import com.example.data.remote.CongressProbeResponse
@@ -24,6 +32,7 @@ import com.example.data.remote.LegalQueryMode
 import com.example.data.remote.OfficialSourcesProbe
 import com.example.data.remote.ProceduralDeadlineRecord
 import com.example.data.remote.SavedCitationRecord
+import com.example.data.remote.ScheduledNotificationRecord
 import com.example.data.remote.SourceProbeResult
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -57,8 +66,20 @@ sealed interface StreamingChatState {
         val sources: List<String>,
         val modelUsed: String = LegalAiService.MODEL_PRIMARY
     ) : StreamingChatState
-    data class Error(val message: String) : StreamingChatState
+    data class Error(
+        val message: String,
+        val isQuotaExceeded: Boolean = false,
+        val failedPrompt: String = ""
+    ) : StreamingChatState
 }
+
+private data class FailedChatAttempt(
+    val conversationId: String?,
+    val prompt: String,
+    val fuero: String,
+    val mode: LegalQueryMode,
+    val userMessagePersisted: Boolean
+)
 
 data class AttachedChatDocument(
     val id: String,
@@ -197,9 +218,20 @@ class LexiaViewModel(
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
 
+    val scheduledNotificationsState: StateFlow<UiState<List<ScheduledNotificationRecord>>> =
+        firestoreRepo.observeScheduledNotifications(currentUserId)
+            .map<List<ScheduledNotificationRecord>, UiState<List<ScheduledNotificationRecord>>> { UiState.Success(it) }
+            .catch { error ->
+                val root = error.unwrapFirestoreError()
+                emit(UiState.Error(root.message ?: "No se pudieron cargar las alertas programadas."))
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+
     val localChunks: StateFlow<List<LegalChunkEntity>> =
         vectorRepo.observeAllChunks()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+
+    private var lastFailedChatAttempt: FailedChatAttempt? = null
 
     private val _selectedMode = MutableStateFlow(LegalQueryMode.RESPUESTA_FUNDAMENTADA)
     val selectedMode: StateFlow<LegalQueryMode> = _selectedMode.asStateFlow()
@@ -298,54 +330,136 @@ class LexiaViewModel(
 
         val mode = _selectedMode.value
         val fuero = _selectedFuero.value
+        executeChatTurn(
+            prompt = prompt,
+            fuero = fuero,
+            mode = mode,
+            existingConversationId = _activeConversationId.value,
+            userMessageAlreadyPersisted = false,
+            preferLiteModel = false
+        )
+    }
+
+    fun retryLastChatPrompt(preferLite: Boolean = false) {
+        val failed = lastFailedChatAttempt ?: return
+        if (_streamingState.value is StreamingChatState.Streaming || _streamingState.value is StreamingChatState.Preparing) {
+            return
+        }
+        executeChatTurn(
+            prompt = failed.prompt,
+            fuero = failed.fuero,
+            mode = failed.mode,
+            existingConversationId = failed.conversationId ?: _activeConversationId.value,
+            userMessageAlreadyPersisted = failed.userMessagePersisted,
+            preferLiteModel = preferLite
+        )
+    }
+
+    fun consumeFailedChatPrompt(): String? {
+        val failedPrompt = (lastFailedChatAttempt?.prompt
+            ?: (_streamingState.value as? StreamingChatState.Error)?.failedPrompt)
+            ?.takeIf { it.isNotBlank() }
+        if (_streamingState.value is StreamingChatState.Error) {
+            _streamingState.value = StreamingChatState.Idle
+        }
+        return failedPrompt
+    }
+
+    private fun executeChatTurn(
+        prompt: String,
+        fuero: String,
+        mode: LegalQueryMode,
+        existingConversationId: String?,
+        userMessageAlreadyPersisted: Boolean,
+        preferLiteModel: Boolean
+    ) {
         val attached = _attachedChatDoc.value
+        lastFailedChatAttempt = FailedChatAttempt(
+            conversationId = existingConversationId,
+            prompt = prompt,
+            fuero = fuero,
+            mode = mode,
+            userMessagePersisted = userMessageAlreadyPersisted
+        )
 
         viewModelScope.launch {
             _streamingState.value = StreamingChatState.Preparing
+            var activeConvId = existingConversationId
+            var persistedUserMsg = userMessageAlreadyPersisted
             try {
-                var convId = _activeConversationId.value
-                if (convId.isNullOrBlank()) {
+                if (activeConvId.isNullOrBlank()) {
                     val created = firestoreRepo.createConversation(
                         title = prompt.take(80),
                         fuero = fuero,
                         mode = mode,
                         lastPreview = prompt
                     )
-                    convId = created.getOrElse { err ->
+                    activeConvId = created.getOrElse { err ->
                         _streamingState.value = StreamingChatState.Error(
-                            err.localizedMessage ?: "No se pudo crear la conversación en Firestore."
+                            message = err.localizedMessage ?: "No se pudo crear la conversación en Firestore.",
+                            isQuotaExceeded = false,
+                            failedPrompt = prompt
                         )
                         return@launch
                     }
-                    _activeConversationId.value = convId
+                    _activeConversationId.value = activeConvId
                 }
 
                 val currentMessages = (messagesState.value as? UiState.Success)?.data.orEmpty()
                 val historyPairs = currentMessages.map { it.role to it.text }
 
-                val userMsgResult = firestoreRepo.addMessage(
-                    conversationId = convId,
-                    role = "USER",
-                    text = prompt,
-                    modelUsed = mode.modelLabel,
-                    citations = emptyList()
-                )
-                if (userMsgResult.isFailure) {
-                    _streamingState.value = StreamingChatState.Error(
-                        userMsgResult.exceptionOrNull()?.localizedMessage
-                            ?: "No se pudo guardar la consulta en Firestore."
+                if (!persistedUserMsg) {
+                    val userMsgResult = firestoreRepo.addMessage(
+                        conversationId = activeConvId,
+                        role = "USER",
+                        text = prompt,
+                        modelUsed = mode.modelLabel,
+                        citations = emptyList()
                     )
-                    return@launch
+                    if (userMsgResult.isFailure) {
+                        _streamingState.value = StreamingChatState.Error(
+                            message = userMsgResult.exceptionOrNull()?.localizedMessage
+                                ?: "No se pudo guardar la consulta en Firestore.",
+                            isQuotaExceeded = false,
+                            failedPrompt = prompt
+                        )
+                        return@launch
+                    }
+                    persistedUserMsg = true
                 }
 
-                val expanded = aiService.expandLegalSearchQuery(prompt)
-                val vectorMatches = vectorRepo.searchHybrid(
+                lastFailedChatAttempt = FailedChatAttempt(
+                    conversationId = activeConvId,
+                    prompt = prompt,
+                    fuero = fuero,
+                    mode = mode,
+                    userMessagePersisted = true
+                )
+
+                val fueroFilter = if (fuero == "General") "Todos" else fuero
+                val localMatches = vectorRepo.searchHybrid(
                     query = prompt,
-                    expandedTerms = expanded,
-                    fueroFilter = if (fuero == "General") "Todos" else fuero,
+                    expandedTerms = "",
+                    fueroFilter = fueroFilter,
                     includeProjects = false,
                     limit = 4
                 )
+                val vectorMatches = if (!preferLiteModel && localMatches.size < 2 && prompt.length >= 10) {
+                    val expanded = aiService.expandLegalSearchQuery(prompt)
+                    if (expanded.isNotBlank()) {
+                        vectorRepo.searchHybrid(
+                            query = prompt,
+                            expandedTerms = expanded,
+                            fueroFilter = fueroFilter,
+                            includeProjects = false,
+                            limit = 4
+                        )
+                    } else {
+                        localMatches
+                    }
+                } else {
+                    localMatches
+                }
 
                 var finalAnswer = ""
                 var finalThinking = ""
@@ -359,7 +473,8 @@ class LexiaViewModel(
                     vectorContext = vectorMatches,
                     conversationHistory = historyPairs,
                     attachedDocumentTitle = attached?.title,
-                    attachedDocumentText = attached?.content
+                    attachedDocumentText = attached?.content,
+                    preferLiteModel = preferLiteModel
                 ).collect { chunk ->
                     finalAnswer = chunk.accumulatedText
                     finalThinking = chunk.thinkingText
@@ -374,7 +489,7 @@ class LexiaViewModel(
                 }
 
                 val assistantResult = firestoreRepo.addMessage(
-                    conversationId = convId,
+                    conversationId = activeConvId,
                     role = "ASSISTANT",
                     text = finalAnswer,
                     modelUsed = finalModel,
@@ -384,19 +499,28 @@ class LexiaViewModel(
                 if (assistantResult.isFailure) {
                     _statusBanner.value = "Respuesta generada, pero no se pudo sincronizar en Firestore."
                 }
-                firestoreRepo.logAuditEvent("CONSULTA_COPILOTO", "Copiloto", "${mode.label} · $fuero", convId, "OK")
+                firestoreRepo.logAuditEvent("CONSULTA_COPILOTO", "Copiloto", "${mode.label} · $fuero ($finalModel)", activeConvId, "OK")
+                lastFailedChatAttempt = null
                 _streamingState.value = StreamingChatState.Idle
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI chat request timed out", e)
                 _streamingState.value = StreamingChatState.Error(
-                    "La consulta superó el tiempo límite (25s + 35s). Intenta nuevamente o acota la pregunta."
+                    message = "La consulta superó el tiempo límite entre modelos. Puedes reintentar o usar el modo ligero sin perder tu pregunta.",
+                    isQuotaExceeded = false,
+                    failedPrompt = prompt
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "AI chat request failed", e)
+                val failureKind = (e as? LegalAiQuotaOrServiceException)?.failureKind
+                    ?: AiResiliencePolicy.classifyFailure(e)
+                val formatted = (e as? LegalAiQuotaOrServiceException)?.message
+                    ?: AiResiliencePolicy.formatSpanishError(e)
                 _streamingState.value = StreamingChatState.Error(
-                    e.localizedMessage ?: "Error al consultar el modelo jurídico de Gemini."
+                    message = formatted,
+                    isQuotaExceeded = failureKind == AiFailureKind.QUOTA_EXCEEDED,
+                    failedPrompt = prompt
                 )
             }
         }
@@ -744,10 +868,28 @@ class LexiaViewModel(
                 fechaGracia = fechaGracia,
                 fundamentoLegal = fundamentoLegal
             )
-            _statusBanner.value = if (res.isSuccess) {
-                "Plazo guardado en tu agenda de Gestión."
+            if (res.isSuccess) {
+                val deadlineId = res.getOrNull().orEmpty().ifBlank { titulo.take(40) }
+                val specs = LegalNotificationPlanner.buildDeadlineReminderSpecs(
+                    resourceId = deadlineId,
+                    titulo = titulo,
+                    fuero = fuero,
+                    fechaVencimientoRaw = fechaVencimiento,
+                    fechaGraciaRaw = fechaGracia
+                )
+                var scheduledCount = 0
+                specs.forEach { spec ->
+                    if (firestoreRepo.scheduleNotification(spec).getOrNull() == true) {
+                        scheduledCount++
+                    }
+                }
+                _statusBanner.value = if (scheduledCount > 0) {
+                    "Plazo guardado con $scheduledCount alertas programadas (48h antes y día de vencimiento)."
+                } else {
+                    "Plazo guardado en tu agenda de Gestión."
+                }
             } else {
-                res.exceptionOrNull()?.localizedMessage ?: "No se pudo guardar el plazo."
+                _statusBanner.value = res.exceptionOrNull()?.localizedMessage ?: "No se pudo guardar el plazo."
             }
         }
     }
@@ -757,6 +899,89 @@ class LexiaViewModel(
             val res = firestoreRepo.markDeadlineStatus(deadlineId, estado)
             if (res.isFailure) {
                 _statusBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Error al actualizar plazo."
+            } else if (estado == "CUMPLIDO") {
+                val list = (scheduledNotificationsState.value as? UiState.Success)?.data.orEmpty()
+                list.filter { it.resourceId == deadlineId && it.status == "PROGRAMADA" }.forEach { notif ->
+                    firestoreRepo.cancelScheduledNotification(notif.id)
+                }
+            }
+        }
+    }
+
+    fun syncFcmDeviceToken(context: Context, showFeedback: Boolean = false) {
+        viewModelScope.launch {
+            val res = NotificationHelper.syncDeviceTokenWithFirestore(context.applicationContext, firestoreRepo)
+            if (showFeedback) {
+                _statusBanner.value = if (res.isSuccess) {
+                    "Dispositivo registrado en Firebase Cloud Messaging."
+                } else {
+                    res.exceptionOrNull()?.localizedMessage ?: "No se pudo registrar el token FCM."
+                }
+            }
+        }
+    }
+
+    suspend fun unregisterDeviceBeforeSignOut(context: Context) {
+        try {
+            val deviceId = NotificationHelper.getOrCreateInstallDeviceId(context.applicationContext)
+            firestoreRepo.disableMessagingDevice(deviceId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Do not block sign-out
+        }
+    }
+
+    fun scheduleCustomNotification(
+        category: LegalAlertCategory,
+        title: String,
+        body: String,
+        scheduledAtIso: String,
+        resourceId: String = "manual"
+    ) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) {
+            _statusBanner.value = "Ingresa un título para programar la alerta."
+            return
+        }
+        val epochMs = LegalNotificationPlanner.parseScheduledIsoToEpoch(scheduledAtIso)
+        if (epochMs == null) {
+            _statusBanner.value = "Fecha/hora inválida. Usa formato AAAA-MM-DDTHH:MM (ej. 2026-12-15T08:30)."
+            return
+        }
+        val cleanIso = scheduledAtIso.trim()
+        val dedupKey = LegalNotificationPlanner.buildDedupKey(
+            category = category,
+            resourceId = resourceId.ifBlank { cleanTitle.take(24) },
+            scheduledDateTimeIso = cleanIso,
+            offsetTag = "manual"
+        )
+        val spec = PlannedNotificationSpec(
+            dedupKey = dedupKey,
+            category = category,
+            title = cleanTitle,
+            body = body.trim().ifBlank { "${category.label} · Programada para $cleanIso" },
+            resourceId = resourceId.trim().ifBlank { "manual" },
+            scheduledAtIso = cleanIso,
+            scheduledEpochMs = epochMs
+        )
+        viewModelScope.launch {
+            val res = firestoreRepo.scheduleNotification(spec)
+            _statusBanner.value = when {
+                res.isFailure -> res.exceptionOrNull()?.localizedMessage ?: "No se pudo programar la notificación."
+                res.getOrNull() == true -> "Alerta '${cleanTitle}' programada (clave anti-duplicados: ${dedupKey.take(18)}…)."
+                else -> "Alerta duplicada evitada: ya existe una notificación idéntica programada o enviada."
+            }
+        }
+    }
+
+    fun cancelNotification(notificationId: String) {
+        viewModelScope.launch {
+            val res = firestoreRepo.cancelScheduledNotification(notificationId)
+            _statusBanner.value = if (res.isSuccess) {
+                "Alerta cancelada."
+            } else {
+                res.exceptionOrNull()?.localizedMessage ?: "No se pudo cancelar la alerta."
             }
         }
     }

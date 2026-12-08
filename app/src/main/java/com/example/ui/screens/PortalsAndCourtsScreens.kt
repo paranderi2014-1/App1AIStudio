@@ -1,7 +1,9 @@
 package com.example.ui.screens
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -29,10 +31,12 @@ import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Directions
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.LocationOn
+import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material.icons.outlined.Phone
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -49,8 +53,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -68,6 +74,7 @@ import com.example.data.catalog.OfficialLegalPortal
 import com.example.data.catalog.ParaguayLegalCatalog
 import com.example.data.catalog.SourceHierarchyLevel
 import com.example.data.catalog.SourceVerificationStatus
+import com.example.data.notifications.LegalNotificationPlanner
 import com.example.data.remote.CongressProbeResponse
 import com.example.data.remote.SourceProbeResult
 import com.example.ui.theme.StatusEstimatedColor
@@ -79,10 +86,13 @@ import com.google.android.gms.maps.CameraUpdateFactory
 import com.google.android.gms.maps.model.CameraPosition
 import com.google.android.gms.maps.model.LatLng
 import com.google.maps.android.compose.GoogleMap
+import com.google.maps.android.compose.MapProperties
+import com.google.maps.android.compose.MapType
 import com.google.maps.android.compose.MapUiSettings
 import com.google.maps.android.compose.Marker
 import com.google.maps.android.compose.MarkerState
 import com.google.maps.android.compose.rememberCameraPositionState
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -373,8 +383,13 @@ fun OfficialPortalsScreen(
             },
             confirmButton = {
                 Button(onClick = {
+                    val url = targetPortal.url
                     pendingExternalPortal = null
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetPortal.url)))
+                    try {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(context, "No hay un navegador disponible en el dispositivo.", Toast.LENGTH_SHORT).show()
+                    }
                 }) {
                     Text("Abrir en navegador")
                 }
@@ -391,11 +406,17 @@ fun OfficialPortalsScreen(
 @Composable
 fun JudicialCourtsMapScreen() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var search by rememberSaveable { mutableStateOf("") }
     var selectedRegion by rememberSaveable { mutableStateOf("Todas") }
     var selectedVenueId by rememberSaveable { mutableStateOf(ParaguayLegalCatalog.judicialVenues.first().id) }
+    var mapTypeName by rememberSaveable { mutableStateOf(MapType.NORMAL.name) }
+    var showParaguayOverview by rememberSaveable { mutableStateOf(false) }
 
     val regions = listOf("Todas", "Capital y Central", "Región Oriental", "Norte y Chaco")
+    val mapType = remember(mapTypeName) {
+        MapType.entries.firstOrNull { it.name == mapTypeName } ?: MapType.NORMAL
+    }
 
     val filteredVenues = remember(search, selectedRegion) {
         ParaguayLegalCatalog.judicialVenues.filter { venue ->
@@ -403,7 +424,8 @@ fun JudicialCourtsMapScreen() {
             val qOk = search.isBlank() ||
                 venue.name.contains(search, ignoreCase = true) ||
                 venue.city.contains(search, ignoreCase = true) ||
-                venue.circunscripcion.contains(search, ignoreCase = true)
+                venue.circunscripcion.contains(search, ignoreCase = true) ||
+                venue.services.contains(search, ignoreCase = true)
             regionOk && qOk
         }
     }
@@ -415,7 +437,7 @@ fun JudicialCourtsMapScreen() {
     }
 
     val mapsKeyConfigured = remember {
-        BuildConfig.MAPS_API_KEY.isNotBlank() && BuildConfig.MAPS_API_KEY != "MY_MAPS_API_KEY"
+        LegalNotificationPlanner.isMapsApiKeyConfigured(BuildConfig.MAPS_API_KEY)
     }
 
     val cameraPositionState = rememberCameraPositionState {
@@ -425,13 +447,22 @@ fun JudicialCourtsMapScreen() {
         )
     }
 
-    LaunchedEffect(selectedVenue.id) {
-        cameraPositionState.animate(
-            CameraUpdateFactory.newLatLngZoom(
-                LatLng(selectedVenue.latitude, selectedVenue.longitude),
-                13.5f
+    LaunchedEffect(selectedVenue.id, showParaguayOverview) {
+        if (showParaguayOverview) {
+            cameraPositionState.animate(
+                CameraUpdateFactory.newLatLngZoom(
+                    LatLng(-23.4425, -58.4438),
+                    5.8f
+                )
             )
-        )
+        } else {
+            cameraPositionState.animate(
+                CameraUpdateFactory.newLatLngZoom(
+                    LatLng(selectedVenue.latitude, selectedVenue.longitude),
+                    13.5f
+                )
+            )
+        }
     }
 
     Column(
@@ -462,27 +493,103 @@ fun JudicialCourtsMapScreen() {
             regions.forEach { region ->
                 FilterChip(
                     selected = selectedRegion == region,
-                    onClick = { selectedRegion = region },
+                    onClick = {
+                        selectedRegion = region
+                        showParaguayOverview = false
+                    },
                     label = { Text(region) },
                     modifier = Modifier.testTag("court_region_$region")
                 )
             }
         }
 
-        LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            items(filteredVenues, key = { it.id }) { venue ->
-                FilterChip(
-                    selected = venue.id == selectedVenue.id,
-                    onClick = { selectedVenueId = venue.id },
-                    label = { Text(venue.city) },
-                    leadingIcon = {
-                        Icon(Icons.Outlined.AccountBalance, contentDescription = null, modifier = Modifier.size(15.dp))
+        if (filteredVenues.isEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Sin sedes coincidentes para \"$search\".",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            search = ""
+                            selectedRegion = "Todas"
+                        },
+                        modifier = Modifier.testTag("courts_clear_filters_button")
+                    ) {
+                        Text("Limpiar filtros")
+                    }
+                }
+            }
+        } else {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(filteredVenues, key = { it.id }) { venue ->
+                    FilterChip(
+                        selected = venue.id == selectedVenue.id && !showParaguayOverview,
+                        onClick = {
+                            showParaguayOverview = false
+                            selectedVenueId = venue.id
+                        },
+                        label = { Text(venue.city) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.AccountBalance, contentDescription = null, modifier = Modifier.size(15.dp))
+                        },
+                        modifier = Modifier.testTag("court_city_chip_${venue.id}")
+                    )
+                }
+            }
+        }
+
+        if (mapsKeyConfigured) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AssistChip(
+                    onClick = {
+                        showParaguayOverview = !showParaguayOverview
+                        if (showParaguayOverview) {
+                            scope.launch {
+                                cameraPositionState.animate(
+                                    CameraUpdateFactory.newLatLngZoom(LatLng(-23.4425, -58.4438), 5.8f)
+                                )
+                            }
+                        }
                     },
-                    modifier = Modifier.testTag("court_city_chip_${venue.id}")
+                    label = { Text(if (showParaguayOverview) "Acercar sede" else "Ver todo Paraguay") },
+                    leadingIcon = { Icon(Icons.Outlined.MyLocation, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                    modifier = Modifier.testTag("courts_overview_chip")
                 )
+                listOf(
+                    MapType.NORMAL to "Mapa",
+                    MapType.HYBRID to "Híbrido",
+                    MapType.TERRAIN to "Relieve"
+                ).forEach { (type, label) ->
+                    FilterChip(
+                        selected = mapType == type,
+                        onClick = { mapTypeName = type.name },
+                        label = { Text(label) }
+                    )
+                }
             }
         }
 
@@ -496,20 +603,34 @@ fun JudicialCourtsMapScreen() {
         ) {
             if (mapsKeyConfigured) {
                 GoogleMap(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("judicial_google_map"),
                     cameraPositionState = cameraPositionState,
-                    uiSettings = MapUiSettings(zoomControlsEnabled = true, mapToolbarEnabled = true)
+                    properties = MapProperties(mapType = mapType),
+                    uiSettings = MapUiSettings(
+                        zoomControlsEnabled = true,
+                        mapToolbarEnabled = true,
+                        compassEnabled = true
+                    )
                 ) {
-                    filteredVenues.forEach { venue ->
-                        Marker(
-                            state = MarkerState(position = LatLng(venue.latitude, venue.longitude)),
-                            title = venue.name,
-                            snippet = venue.circunscripcion,
-                            onClick = {
-                                selectedVenueId = venue.id
-                                false
+                    val markersToShow = if (filteredVenues.isNotEmpty()) filteredVenues else listOf(selectedVenue)
+                    markersToShow.forEach { venue ->
+                        key(venue.id) {
+                            val markerState = remember(venue.id) {
+                                MarkerState(position = LatLng(venue.latitude, venue.longitude))
                             }
-                        )
+                            Marker(
+                                state = markerState,
+                                title = venue.name,
+                                snippet = "${venue.circunscripcion} · ${venue.phone}",
+                                onClick = {
+                                    showParaguayOverview = false
+                                    selectedVenueId = venue.id
+                                    false
+                                }
+                            )
+                        }
                     }
                 }
             } else {
@@ -517,19 +638,42 @@ fun JudicialCourtsMapScreen() {
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("courts_missing_maps_key_card")
                 ) {
                     Column(
-                        modifier = Modifier.fillMaxSize().padding(20.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(18.dp),
                         verticalArrangement = Arrangement.Center,
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Icon(Icons.Outlined.LocationOn, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
+                        Icon(
+                            imageVector = Icons.Outlined.LocationOn,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(36.dp)
+                        )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(selectedVenue.name, style = MaterialTheme.typography.titleMedium)
-                        Text("Lat ${selectedVenue.latitude}, Lng ${selectedVenue.longitude}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = "Coordenadas verificadas: ${selectedVenue.latitude}, ${selectedVenue.longitude}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text(stringResource(R.string.courts_missing_maps_key), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            text = stringResource(R.string.courts_missing_maps_key),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Paquete Android a restringir en Google Cloud Console: com.aistudio.lexiapychat.kpmxqr",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
                     }
                 }
             }
@@ -562,7 +706,11 @@ fun JudicialCourtsMapScreen() {
                         onClick = {
                             val label = Uri.encode(selectedVenue.name)
                             val geoUri = Uri.parse("geo:${selectedVenue.latitude},${selectedVenue.longitude}?q=${selectedVenue.latitude},${selectedVenue.longitude}($label)")
-                            context.startActivity(Intent(Intent.ACTION_VIEW, geoUri))
+                            try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, geoUri))
+                            } catch (_: ActivityNotFoundException) {
+                                Toast.makeText(context, "No hay app de mapas instalada para abrir indicaciones.", Toast.LENGTH_SHORT).show()
+                            }
                         },
                         modifier = Modifier.testTag("navigate_court_button")
                     ) {

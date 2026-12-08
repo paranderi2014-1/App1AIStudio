@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import android.content.Context
 import com.example.R
+import com.example.data.notifications.PlannedNotificationSpec
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -115,6 +116,9 @@ class LegalFirestoreRepository(
 
     fun observeAuditLogs(userId: String): Flow<List<AuditEventRecord>> =
         observeUserCollection(userId, "auditLogs", "createdAt", Query.Direction.DESCENDING)
+
+    fun observeScheduledNotifications(userId: String): Flow<List<ScheduledNotificationRecord>> =
+        observeUserCollection(userId, "scheduledNotifications", "scheduledEpochMs", Query.Direction.ASCENDING)
 
     suspend fun createConversation(
         title: String,
@@ -551,5 +555,184 @@ class LegalFirestoreRepository(
             "updatedAt" to FieldValue.serverTimestamp()
         )
         docRef.set(payload).await()
+    }
+
+    suspend fun registerMessagingDevice(
+        deviceId: String,
+        fcmToken: String,
+        appVersion: String,
+        notificationsEnabled: Boolean
+    ): Result<Unit> {
+        var docPath = "users/unauthenticated/devices/$deviceId"
+        return try {
+            val uid = requireUserId()
+            val safeId = deviceId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120)
+            require(safeId.isNotBlank() && fcmToken.isNotBlank())
+            val docRef = db.collection("users").document(uid).collection("devices").document(safeId)
+            docPath = docRef.path
+            val existingSnap = docRef.get().await()
+            val cleanToken = fcmToken.trim().take(512)
+            val cleanVersion = appVersion.trim().ifEmpty { "1.0" }.take(32)
+            if (existingSnap.exists()) {
+                docRef.update(
+                    mapOf(
+                        "fcmToken" to cleanToken,
+                        "platform" to "ANDROID",
+                        "appVersion" to cleanVersion,
+                        "notificationsEnabled" to notificationsEnabled,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                docRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "deviceId" to safeId,
+                        "fcmToken" to cleanToken,
+                        "platform" to "ANDROID",
+                        "appVersion" to cleanVersion,
+                        "notificationsEnabled" to notificationsEnabled,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun disableMessagingDevice(deviceId: String): Result<Unit> {
+        var docPath = "users/unauthenticated/devices/$deviceId"
+        return try {
+            val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+            val safeId = deviceId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120)
+            val docRef = db.collection("users").document(uid).collection("devices").document(safeId)
+            docPath = docRef.path
+            val snap = docRef.get().await()
+            if (snap.exists()) {
+                docRef.update(
+                    mapOf(
+                        "notificationsEnabled" to false,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Programa una notificación de forma idempotente usando dedupKey como ID del documento.
+     * Devuelve true si se creó/reactivó una nueva alerta, o false si ya estaba programada/enviada.
+     */
+    suspend fun scheduleNotification(spec: PlannedNotificationSpec): Result<Boolean> {
+        var docPath = "users/unauthenticated/scheduledNotifications/${spec.dedupKey}"
+        return try {
+            val uid = requireUserId()
+            val safeId = spec.dedupKey.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128)
+            require(safeId.isNotBlank())
+            val docRef = db.collection("users").document(uid)
+                .collection("scheduledNotifications").document(safeId)
+            docPath = docRef.path
+
+            val existingSnap = docRef.get().await()
+            if (existingSnap.exists()) {
+                val currentStatus = existingSnap.getString("status").orEmpty()
+                if (currentStatus == "PROGRAMADA" || currentStatus == "ENVIADA") {
+                    return Result.success(false)
+                }
+                docRef.update(
+                    mapOf(
+                        "title" to spec.title.trim().ifEmpty { "Recordatorio Corporate Gold" }.take(180),
+                        "body" to spec.body.trim().ifEmpty { spec.category.label }.take(600),
+                        "scheduledAtIso" to spec.scheduledAtIso.trim().take(40),
+                        "scheduledEpochMs" to spec.scheduledEpochMs.coerceAtLeast(0L),
+                        "status" to "PROGRAMADA",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+                return Result.success(true)
+            }
+
+            val payload = mapOf(
+                "userId" to uid,
+                "dedupKey" to safeId,
+                "category" to spec.category.name,
+                "title" to spec.title.trim().ifEmpty { "Recordatorio Corporate Gold" }.take(180),
+                "body" to spec.body.trim().ifEmpty { spec.category.label }.take(600),
+                "resourceId" to spec.resourceId.trim().take(128),
+                "scheduledAtIso" to spec.scheduledAtIso.trim().take(40),
+                "scheduledEpochMs" to spec.scheduledEpochMs.coerceAtLeast(0L),
+                "status" to "PROGRAMADA",
+                "sentCount" to 0L,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.set(payload).await()
+            logAuditEventInternal(
+                uid,
+                "PROGRAMAR_ALERTA_FCM",
+                "Notificaciones",
+                "${spec.category.name}: ${spec.title.take(100)} (${spec.scheduledAtIso})",
+                safeId,
+                "OK"
+            )
+            Result.success(true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun cancelScheduledNotification(notificationId: String): Result<Unit> {
+        var docPath = "users/unauthenticated/scheduledNotifications/$notificationId"
+        return try {
+            val uid = requireUserId()
+            val docRef = db.collection("users").document(uid)
+                .collection("scheduledNotifications").document(notificationId)
+            docPath = docRef.path
+            docRef.update(
+                mapOf(
+                    "status" to "CANCELADA",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            logAuditEventInternal(uid, "CANCELAR_ALERTA_FCM", "Notificaciones", "Alerta cancelada", notificationId, "OK")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteScheduledNotification(notificationId: String): Result<Unit> {
+        var docPath = "users/unauthenticated/scheduledNotifications/$notificationId"
+        return try {
+            val uid = requireUserId()
+            val docRef = db.collection("users").document(uid)
+                .collection("scheduledNotifications").document(notificationId)
+            docPath = docRef.path
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
     }
 }

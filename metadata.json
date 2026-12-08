@@ -1,0 +1,6 @@
+{
+  "name": "Corporate Gold",
+  "description": "IA Jurídica Premium para abogados y estudios jurídicos del Paraguay: copiloto conversacional, corpus normativo versionado, análisis documental OCR, redacción, estrategia y plazos procesales.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

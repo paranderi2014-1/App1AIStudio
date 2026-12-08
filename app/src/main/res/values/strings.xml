@@ -1,0 +1,38 @@
+<resources>
+    <string name="app_name">Corporate Gold</string>
+    <string name="app_subtitle">IA Jurídica Premium · Paraguay</string>
+    <string name="auth_headline">Copiloto jurídico de alto nivel para el Paraguay</string>
+    <string name="auth_description">Asistencia jurídica profesional con trazabilidad documental, corpus normativo versionado, análisis de expedientes OCR, redacción inteligente, estrategia y cálculo de plazos procesales.</string>
+    <string name="auth_google_button">Ingresar con Google</string>
+    <string name="auth_loading">Verificando sesión profesional…</string>
+    <string name="auth_error_cancelled">Inicio de sesión cancelado. Selecciona una cuenta de Google para acceder a tus expedientes privados.</string>
+
+    <string name="nav_dashboard">Inicio</string>
+    <string name="nav_chat">Copiloto</string>
+    <string name="nav_workshop">Taller IA</string>
+    <string name="nav_library">Biblioteca</string>
+    <string name="nav_operations">Gestión</string>
+
+    <string name="toggle_theme_to_dark">Cambiar a modo Gold Oscuro</string>
+    <string name="toggle_theme_to_light">Cambiar a modo Editorial Claro</string>
+    <string name="sign_out">Cerrar sesión</string>
+
+    <string name="mode_search_grounding">Fuentes Web Oficiales</string>
+    <string name="mode_high_thinking">Investigación Profunda</string>
+    <string name="mode_structured_legal">Dictamen Estructurado</string>
+    <string name="chat_input_hint">Consulta normativa, analiza hechos, compara versiones o solicita un borrador…</string>
+    <string name="chat_send">Enviar</string>
+    <string name="chat_listen_tts">Escuchar dictamen</string>
+    <string name="chat_stop_tts">Detener audio</string>
+    <string name="chat_save_citation">Guardar cita</string>
+    <string name="chat_new_thread">Nueva consulta</string>
+
+    <string name="vector_search_hint">Buscar por concepto, hecho, artículo, ley o relación normativa…</string>
+    <string name="vector_import_doc">Importar archivo</string>
+    <string name="vector_paste_doc">Cargar norma o texto</string>
+
+    <string name="sources_header">Directorio Institucional de Fuentes (Paraguay)</string>
+    <string name="courts_header">Circunscripciones y Sedes Judiciales</string>
+    <string name="courts_search_hint">Filtrar por ciudad, sede o circunscripción…</string>
+    <string name="courts_missing_maps_key">Configura MAPS_API_KEY en el panel Secrets de AI Studio para visualizar el mapa interactivo.</string>
+</resources>

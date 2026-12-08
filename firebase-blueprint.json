@@ -1,0 +1,210 @@
+{
+  "entities": {
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Hilo conversacional jurídico privado del abogado o estudio",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "UID del propietario autenticado" },
+        "title": { "type": "string", "description": "Título del asunto o consulta" },
+        "fuero": { "type": "string", "description": "Materia o fuero jurídico aplicable" },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "SEARCH_GROUNDING",
+            "HIGH_THINKING",
+            "RESPUESTA_FUNDAMENTADA",
+            "INVESTIGACION_PROFUNDA",
+            "ANALISIS_EXPEDIENTE",
+            "REDACCION",
+            "COMPARACION",
+            "EXPLICACION_SENCILLA"
+          ],
+          "description": "Modo de trabajo jurídico del copiloto"
+        },
+        "lastPreview": { "type": "string", "description": "Extracto del último mensaje" },
+        "messageCount": { "type": "integer", "description": "Cantidad de mensajes en la conversación" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Timestamp de servidor al crear" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Timestamp de servidor al actualizar" }
+      },
+      "required": ["userId", "title", "fuero", "mode", "lastPreview", "messageCount", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Mensaje dentro de una conversación jurídica aislada",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "conversationId": { "type": "string" },
+        "role": { "type": "string", "enum": ["USER", "ASSISTANT"] },
+        "text": { "type": "string" },
+        "thinkingSummary": { "type": "string" },
+        "modelUsed": { "type": "string" },
+        "citations": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "conversationId", "role", "text", "modelUsed", "citations", "createdAt", "updatedAt"]
+    },
+    "SavedCitation": {
+      "title": "SavedCitation",
+      "description": "Cita normativa o jurisprudencial verificada y guardada por el usuario",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "fuero": { "type": "string" },
+        "sourceName": { "type": "string" },
+        "sourceUrl": { "type": "string" },
+        "excerpt": { "type": "string" },
+        "academicNote": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "fuero", "sourceName", "sourceUrl", "excerpt", "academicNote", "createdAt", "updatedAt"]
+    },
+    "CustomDocumentRecord": {
+      "title": "CustomDocumentRecord",
+      "description": "Metadatos de documento jurídico o expediente indexado con SHA-256",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "fuero": { "type": "string" },
+        "sourceType": { "type": "string", "enum": ["IMPORTADO", "TEXTO", "ESTRUCTURA", "EXPEDIENTE", "CORPUS"] },
+        "chunkCount": { "type": "integer" },
+        "charCount": { "type": "integer" },
+        "summary": { "type": "string" },
+        "sha256": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "fuero", "sourceType", "chunkCount", "charCount", "summary", "createdAt", "updatedAt"]
+    },
+    "LegalCaseRecord": {
+      "title": "LegalCaseRecord",
+      "description": "Expediente o asunto jurídico privado aislado por usuario",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "caratula": { "type": "string" },
+        "expedienteNro": { "type": "string" },
+        "fuero": { "type": "string" },
+        "juzgado": { "type": "string" },
+        "circunscripcion": { "type": "string" },
+        "estado": { "type": "string", "enum": ["ACTIVO", "EN_TRAMITE", "SUSPENDIDO", "ARCHIVADO"] },
+        "riesgoNivel": { "type": "string", "enum": ["BAJO", "MEDIO", "ALTO", "CRITICO"] },
+        "involucraNinez": { "type": "boolean" },
+        "resumen": { "type": "string" },
+        "siguientePaso": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "caratula", "expedienteNro", "fuero", "juzgado", "circunscripcion", "estado", "riesgoNivel", "involucraNinez", "resumen", "siguientePaso", "createdAt", "updatedAt"]
+    },
+    "ProceduralDeadlineRecord": {
+      "title": "ProceduralDeadlineRecord",
+      "description": "Vencimiento y plazo de gracia procesal calculado con base legal",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "caseId": { "type": "string" },
+        "titulo": { "type": "string" },
+        "fuero": { "type": "string" },
+        "tipoPlazo": { "type": "string" },
+        "fechaNotificacion": { "type": "string" },
+        "fechaVencimiento": { "type": "string" },
+        "fechaGracia": { "type": "string" },
+        "fundamentoLegal": { "type": "string" },
+        "estado": { "type": "string", "enum": ["PENDIENTE", "CUMPLIDO", "VENCIDO"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "caseId", "titulo", "fuero", "tipoPlazo", "fechaNotificacion", "fechaVencimiento", "fechaGracia", "fundamentoLegal", "estado", "createdAt", "updatedAt"]
+    },
+    "CorpusValidationRecord": {
+      "title": "CorpusValidationRecord",
+      "description": "Registro de validación humana sobre estado normativo y publicación en biblioteca",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "documentId": { "type": "string" },
+        "documentTitle": { "type": "string" },
+        "estadoNormativo": {
+          "type": "string",
+          "enum": [
+            "por_verificar",
+            "publicada_no_vigente",
+            "vigente",
+            "vigente_con_modificaciones",
+            "suspendida",
+            "derogada_parcialmente",
+            "derogada",
+            "vigencia_agotada"
+          ]
+        },
+        "estadoEditorial": {
+          "type": "string",
+          "enum": ["borrador", "en_revision", "publicado", "retirado"]
+        },
+        "revisorNombre": { "type": "string" },
+        "sha256": { "type": "string" },
+        "fuenteUrl": { "type": "string" },
+        "observaciones": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "documentId", "documentTitle", "estadoNormativo", "estadoEditorial", "revisorNombre", "sha256", "fuenteUrl", "observaciones", "createdAt", "updatedAt"]
+    },
+    "AuditEventRecord": {
+      "title": "AuditEventRecord",
+      "description": "Bitácora inmutable de auditoría de accesos, análisis y validaciones del usuario",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "accion": { "type": "string" },
+        "modulo": { "type": "string" },
+        "detalle": { "type": "string" },
+        "recursoId": { "type": "string" },
+        "estado": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "accion", "modulo", "detalle", "recursoId", "estado", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Conversaciones jurídicas privadas del usuario"
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Mensajes individuales dentro de cada hilo"
+    },
+    "/users/{userId}/savedCitations/{citationId}": {
+      "schema": { "$ref": "#/entities/SavedCitation" },
+      "description": "Citas normativas y jurisprudenciales guardadas"
+    },
+    "/users/{userId}/customDocuments/{documentId}": {
+      "schema": { "$ref": "#/entities/CustomDocumentRecord" },
+      "description": "Documentos e índices locales sincronizados del usuario"
+    },
+    "/users/{userId}/cases/{caseId}": {
+      "schema": { "$ref": "#/entities/LegalCaseRecord" },
+      "description": "Expedientes jurídicos privados del usuario"
+    },
+    "/users/{userId}/deadlines/{deadlineId}": {
+      "schema": { "$ref": "#/entities/ProceduralDeadlineRecord" },
+      "description": "Plazos y vencimientos procesales calculados"
+    },
+    "/users/{userId}/corpusReviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/CorpusValidationRecord" },
+      "description": "Validaciones humanas de vigencia y revisión editorial"
+    },
+    "/users/{userId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditEventRecord" },
+      "description": "Bitácora de auditoría de acciones del usuario"
+    }
+  }
+}
